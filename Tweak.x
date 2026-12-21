@@ -4,7 +4,12 @@
 // same code covers Camera.app and the lock-screen camera (which on iOS 6 runs
 // inside SpringBoard — that's the process the old tweak missed).
 //
-// Photos: the JPEG's pixels are flipped in the capture completion handler.
+// Photos: the pixels are flipped in the capture completion handler. There are
+// two capture calls to cover:
+//   - Camera.app and the lock screen use the private captureStillImageSurface...
+//     call, which hands back IOSurfaces (full photo + preview for thumbnails).
+//     1.1.0 missed this one, so Camera photos were not mirrored.
+//   - The camera inside other apps (Messages) uses the public JPEG buffer call.
 // (1.0 used connection mirroring, which iOS 6 only applies as a mirrored EXIF
 // orientation: Photos honors it, Messages strips it when sending.)
 // Videos: movie-output connection mirroring.
@@ -13,6 +18,10 @@
 #import <AVFoundation/AVFoundation.h>
 #import <CoreMedia/CoreMedia.h>
 #import <ImageIO/ImageIO.h>
+#import <UIKit/UIKit.h>
+#include <objc/runtime.h>
+#include <dlfcn.h>
+#include <string.h>
 
 static BOOL gApplying = NO;
 static int gLogLines = 0;
@@ -29,6 +38,8 @@ static void MFLog(NSString *fmt, ...) {
     if (f) {
         fputs([line UTF8String], f);
         fclose(f);
+    } else {
+        NSLog(@"[MirrorFront] %@", msg); // sandboxed (Camera, Messages)
     }
 }
 
@@ -160,6 +171,192 @@ static CMSampleBufferRef MFCreateFlippedBuffer(CMSampleBufferRef sb) {
     return nsb;
 }
 
+// ---- IOSurface photos (Camera.app, lock screen) ----
+
+typedef void *MFSurface;
+static int (*sLock)(MFSurface, uint32_t, uint32_t *);
+static int (*sUnlock)(MFSurface, uint32_t, uint32_t *);
+static void *(*sBase)(MFSurface);
+static void *(*sBasePlane)(MFSurface, size_t);
+static size_t (*sWidth)(MFSurface);
+static size_t (*sHeight)(MFSurface);
+static size_t (*sRow)(MFSurface);
+static size_t (*sWidthPlane)(MFSurface, size_t);
+static size_t (*sHeightPlane)(MFSurface, size_t);
+static size_t (*sRowPlane)(MFSurface, size_t);
+static size_t (*sAlloc)(MFSurface);
+static uint32_t (*sFormat)(MFSurface);
+
+static BOOL MFLoadSurfaceAPI(void) {
+    static int state = 0; // 0 not tried, 1 ok, -1 missing
+    if (state) return state > 0;
+    void *h = dlopen("/System/Library/PrivateFrameworks/IOSurface.framework/IOSurface", RTLD_LAZY);
+    if (h) {
+        sLock = dlsym(h, "IOSurfaceLock");
+        sUnlock = dlsym(h, "IOSurfaceUnlock");
+        sBase = dlsym(h, "IOSurfaceGetBaseAddress");
+        sBasePlane = dlsym(h, "IOSurfaceGetBaseAddressOfPlane");
+        sWidth = dlsym(h, "IOSurfaceGetWidth");
+        sHeight = dlsym(h, "IOSurfaceGetHeight");
+        sRow = dlsym(h, "IOSurfaceGetBytesPerRow");
+        sWidthPlane = dlsym(h, "IOSurfaceGetWidthOfPlane");
+        sHeightPlane = dlsym(h, "IOSurfaceGetHeightOfPlane");
+        sRowPlane = dlsym(h, "IOSurfaceGetBytesPerRowOfPlane");
+        sAlloc = dlsym(h, "IOSurfaceGetAllocSize");
+        sFormat = dlsym(h, "IOSurfaceGetPixelFormat");
+    }
+    BOOL ok = sLock && sUnlock && sBase && sBasePlane && sWidth && sHeight && sRow &&
+        sWidthPlane && sHeightPlane && sRowPlane && sAlloc && sFormat;
+    state = ok ? 1 : -1;
+    if (!ok) MFLog(@"IOSurface functions missing");
+    return ok;
+}
+
+// Mirror raw pixels in place. vertical = swap rows, else reverse each row.
+static BOOL MFFlipRaw(uint8_t *base, size_t w, size_t h, size_t row, size_t bpp, BOOL vertical) {
+    if (!base || !w || !h || w * bpp > row) return NO;
+    if (vertical) {
+        uint8_t *tmp = malloc(row);
+        if (!tmp) return NO;
+        for (size_t y = 0; y < h / 2; y++) {
+            uint8_t *a = base + y * row, *b = base + (h - 1 - y) * row;
+            memcpy(tmp, a, w * bpp);
+            memcpy(a, b, w * bpp);
+            memcpy(b, tmp, w * bpp);
+        }
+        free(tmp);
+        return YES;
+    }
+    for (size_t y = 0; y < h; y++) {
+        uint8_t *a = base + y * row, *b = a + (w - 1) * bpp;
+        for (; a < b; a += bpp, b -= bpp) {
+            for (size_t i = 0; i < bpp; i++) {
+                uint8_t t = a[i];
+                a[i] = b[i];
+                b[i] = t;
+            }
+        }
+    }
+    return YES;
+}
+
+static NSData *MFFlipJPEG(NSData *jpeg, BOOL vertical, double quality) {
+    CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)jpeg, NULL);
+    if (!src) return nil;
+    CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, NULL);
+    NSDictionary *props = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(src, 0, NULL));
+    CFRelease(src);
+    if (!img) return nil;
+    size_t w = CGImageGetWidth(img), h = CGImageGetHeight(img);
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(NULL, w, h, 8, 0, cs, kCGImageAlphaNoneSkipLast);
+    CGColorSpaceRelease(cs);
+    if (!ctx) {
+        CGImageRelease(img);
+        return nil;
+    }
+    CGContextTranslateCTM(ctx, vertical ? 0 : w, vertical ? h : 0);
+    CGContextScaleCTM(ctx, vertical ? 1 : -1, vertical ? -1 : 1);
+    CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), img);
+    CGImageRelease(img);
+    CGImageRef flipped = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    if (!flipped) return nil;
+    NSMutableData *out = [NSMutableData data];
+    CGImageDestinationRef dst = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)out, CFSTR("public.jpeg"), 1, NULL);
+    BOOL ok = NO;
+    if (dst) {
+        NSMutableDictionary *outProps = [props mutableCopy] ?: [NSMutableDictionary dictionary];
+        outProps[(__bridge NSString *)kCGImageDestinationLossyCompressionQuality] = @(quality);
+        CGImageDestinationAddImage(dst, flipped, (__bridge CFDictionaryRef)outProps);
+        ok = CGImageDestinationFinalize(dst);
+        CFRelease(dst);
+    }
+    CGImageRelease(flipped);
+    return ok ? out : nil;
+}
+
+// Mirror a capture surface in place. *size is the byte count the Camera passes
+// along with it; it only changes for JPEG surfaces. On failure nothing changes.
+static BOOL MFFlipSurface(MFSurface s, unsigned long *size, BOOL vertical, NSString *what) {
+    if (!s || !MFLoadSurfaceAPI()) return NO;
+    int err = sLock(s, 0, NULL);
+    if (err) {
+        MFLog(@"%@: lock failed %d", what, err);
+        return NO;
+    }
+    BOOL ok = NO;
+    uint32_t fmt = sFormat(s);
+    size_t alloc = sAlloc(s);
+    unsigned long was = *size;
+    uint8_t *base = sBase(s);
+    if (base && was > 4 && was <= alloc && base[0] == 0xFF && base[1] == 0xD8 && base[2] == 0xFF) {
+        NSData *jpeg = [NSData dataWithBytes:base length:was];
+        double q[] = { 0.93, 0.85, 0.75 };
+        for (int i = 0; i < 3 && !ok; i++) {
+            @autoreleasepool {
+                NSData *out = MFFlipJPEG(jpeg, vertical, q[i]);
+                if (!out) break;
+                if ([out length] <= alloc) {
+                    memcpy(base, [out bytes], [out length]);
+                    *size = [out length];
+                    ok = YES;
+                }
+            }
+        }
+    } else if (fmt == 'BGRA') {
+        ok = MFFlipRaw(base, sWidth(s), sHeight(s), sRow(s), 4, vertical);
+    } else if (fmt == '420f' || fmt == '420v') {
+        ok = MFFlipRaw(sBasePlane(s, 0), sWidthPlane(s, 0), sHeightPlane(s, 0), sRowPlane(s, 0), 1, vertical) &&
+            MFFlipRaw(sBasePlane(s, 1), sWidthPlane(s, 1), sHeightPlane(s, 1), sRowPlane(s, 1), 2, vertical);
+    }
+    MFLog(@"%@: %@ fmt %08x %lux%lu row %lu alloc %lu size %lu -> %lu %@", what, ok ? @"flipped" : @"NOT flipped",
+        fmt, (unsigned long)sWidth(s), (unsigned long)sHeight(s), (unsigned long)sRow(s), (unsigned long)alloc,
+        was, *size, vertical ? @"vertical" : @"horizontal");
+    sUnlock(s, 0, NULL);
+    return ok;
+}
+
+// The capture animation shows the preview surface, and for the front camera
+// PLCameraView mirrors it itself (setupAnimatePreviewDown:flipImage:). Keep an
+// unmirrored copy for it, or the two flips cancel out and the picture flashes
+// unmirrored. A copy (not flipImage:NO) stays right in landscape too.
+static UIImage *gAnimationImage = nil;
+
+static void MFSetAnimationImage(UIImage *image) {
+    @synchronized ([UIImage class]) {
+        gAnimationImage = image;
+    }
+}
+
+static UIImage *MFTakeAnimationImage(void) {
+    @synchronized ([UIImage class]) {
+        UIImage *image = gAnimationImage;
+        gAnimationImage = nil;
+        return image;
+    }
+}
+
+static UIImage *MFCopyBGRASurface(MFSurface s) {
+    if (!s || !MFLoadSurfaceAPI() || sFormat(s) != 'BGRA') return nil;
+    if (sLock(s, 1, NULL)) return nil; // 1 = read only
+    size_t w = sWidth(s), h = sHeight(s), row = sRow(s);
+    void *base = sBase(s);
+    NSData *data = (base && w && h && row >= w * 4 && row * h <= sAlloc(s)) ? [NSData dataWithBytes:base length:row * h] : nil;
+    sUnlock(s, 1, NULL);
+    if (!data) return nil;
+    CGDataProviderRef dp = CGDataProviderCreateWithCFData((__bridge CFDataRef)data);
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGImageRef cg = CGImageCreate(w, h, 8, 32, row, cs, (CGBitmapInfo)kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little,
+        dp, NULL, false, kCGRenderingIntentDefault);
+    CGColorSpaceRelease(cs);
+    CGDataProviderRelease(dp);
+    if (!cg) return nil;
+    UIImage *image = [UIImage imageWithCGImage:cg scale:1 orientation:UIImageOrientationUp];
+    CGImageRelease(cg);
+    return image;
+}
+
 static void MFApply(AVCaptureConnection *c, NSString *why) {
     if (!MFIsFrontOutputConnection(c)) return;
     if (![c isVideoMirroringSupported]) {
@@ -261,6 +458,38 @@ static void MFApplySession(AVCaptureSession *s, NSString *why) {
     });
 }
 
+// Camera.app and the lock-screen camera. Private: hands back the photo and its
+// preview as IOSurfaces.
+- (void)captureStillImageSurfaceAsynchronouslyFromConnection:(AVCaptureConnection *)connection completionHandler:(void (^)(void *, unsigned long, void *, unsigned long, CFDictionaryRef, NSError *))handler
+{
+    MFSetAnimationImage(nil);
+    if (!handler || !MFIsFrontStill(connection)) {
+        %orig;
+        return;
+    }
+    MFUnmirrorStill(connection);
+    void (^orig)(void *, unsigned long, void *, unsigned long, CFDictionaryRef, NSError *) = [handler copy];
+    %orig(connection, ^(void *photo, unsigned long photoSize, void *preview, unsigned long previewSize, CFDictionaryRef props, NSError *err) {
+        if (photo && !err) {
+            @try {
+                int orient = 1;
+                CFTypeRef o = props ? CFDictionaryGetValue(props, kCGImagePropertyOrientation) : NULL;
+                if (o && CFGetTypeID(o) == CFNumberGetTypeID()) orient = [(__bridge NSNumber *)o intValue];
+                BOOL sideways = (orient >= 5 && orient <= 8);
+                MFLog(@"surface photo, orient %d", orient);
+                if (MFFlipSurface(photo, &photoSize, sideways, @"photo") && preview) {
+                    UIImage *unmirrored = MFCopyBGRASurface(preview);
+                    if (MFFlipSurface(preview, &previewSize, sideways, @"preview"))
+                        MFSetAnimationImage(unmirrored);
+                }
+            } @catch (NSException *e) {
+                MFLog(@"surface: exception %@", e);
+            }
+        }
+        orig(photo, photoSize, preview, previewSize, props, err);
+    });
+}
+
 %end
 
 %hook AVCaptureMovieFileOutput
@@ -275,7 +504,30 @@ static void MFApplySession(AVCaptureSession *s, NSString *why) {
 
 %end
 
+%group CameraView
+%hook PLCameraView
+
+- (void)_openIrisAndAnimatePreviewImage:(UIImage *)image
+{
+    UIImage *unmirrored = MFTakeAnimationImage();
+    if (image && unmirrored) {
+        MFLog(@"animation: using unmirrored copy");
+        %orig(unmirrored);
+        return;
+    }
+    %orig;
+}
+
+%end
+%end
+
 %ctor {
     MFLog(@"loaded");
     %init;
+    // Not every process we load into has PhotoLibrary.framework.
+    if (objc_getClass("PLCameraView")) {
+        %init(CameraView);
+    } else {
+        MFLog(@"PLCameraView not loaded here");
+    }
 }
